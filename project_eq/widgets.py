@@ -68,6 +68,7 @@ def label(text="", role=None, wrap=False):
 
 def button(text, slot, primary=False):
     widget = QPushButton(text)
+    widget.setCursor(Qt.CursorShape.PointingHandCursor)
     widget.clicked.connect(slot)
     if primary:
         widget.setObjectName("primary")
@@ -115,8 +116,8 @@ def card(layout, title=""):
     frame = QFrame()
     frame.setObjectName("card")
     column = QVBoxLayout(frame)
-    column.setContentsMargins(15, 13, 15, 13)
-    column.setSpacing(9)
+    column.setContentsMargins(18, 16, 18, 16)
+    column.setSpacing(11)
     if title:
         column.addWidget(label(title, "section"))
     layout.addWidget(frame)
@@ -129,8 +130,8 @@ def page(stack):
     widget = QWidget()
     widget.setObjectName("page")
     layout = QVBoxLayout(widget)
-    layout.setContentsMargins(2, 3, 9, 3)
-    layout.setSpacing(12)
+    layout.setContentsMargins(2, 12, 10, 3)
+    layout.setSpacing(14)
     scroll.setWidget(widget)
     stack.addWidget(scroll)
     return layout
@@ -145,27 +146,6 @@ def confirm(parent, title, message):
     dialog.setEscapeButton(cancel)
     dialog.exec()
     return dialog.clickedButton() == accept
-
-
-def approve(parent, endpoint, description, payload):
-    dialog = QDialog(parent)
-    dialog.setWindowTitle("授权发送给模型")
-    dialog.resize(580, 445)
-    layout = QVBoxLayout(dialog)
-    layout.addWidget(label(endpoint, "section", True))
-    layout.addWidget(label(description + "\n请尊重聊天对象的隐私，仅授权发送必要内容。", "note", True))
-    preview = QPlainTextEdit(payload)
-    preview.setReadOnly(True)
-    layout.addWidget(preview)
-    controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-    allow = controls.addButton("授权这一次", QDialogButtonBox.ButtonRole.AcceptRole)
-    controls.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-    controls.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
-    allow.setAutoDefault(False)
-    controls.accepted.connect(dialog.accept)
-    controls.rejected.connect(dialog.reject)
-    layout.addWidget(controls)
-    return dialog.exec() == QDialog.DialogCode.Accepted
 
 
 def edit_memory(parent, data, locked_contact=False):

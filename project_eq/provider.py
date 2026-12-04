@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from .analysis import Transcript
 from .config import Config
-from .replies import Result
+from .replies import REWRITE_GUIDANCE, Result, Rewrite
 
 
 class Provider(Protocol):
@@ -151,6 +151,19 @@ class MockProvider:
                 ],
                 memories=[{"category": "自定义规则", "content": "演示条目：对方暂时不想聊时，先留出空间。"}],
             )
+        elif schema is Rewrite:
+            text = json.loads(data)["当前回复"]
+            rules = {
+                "短一点": (("我想跟你说的是，", ""), ("我只是想说，", ""), ("的时候", "时")),
+                "更口语": (("倘若", "要是"), ("如果你愿意的话", "你愿意的话"), ("稍后", "晚点")),
+                "更直接": (("我想跟你说的是，", ""), ("我是想说，", ""), ("我想问一下，", "")),
+            }
+            for mode, guidance in REWRITE_GUIDANCE.items():
+                if guidance in instruction:
+                    for old, new in rules[mode]:
+                        text = text.replace(old, new)
+                    break
+            result = Rewrite(text=text.strip() or json.loads(data)["当前回复"])
         else:
             result = "Mock 已连接"
         rendered = result.model_dump_json(indent=2) if isinstance(result, BaseModel) else result

@@ -6,12 +6,12 @@ import pytest
 from pydantic import ValidationError
 
 from project_eq.analysis import Transcript, show_transcript
-from project_eq.config import Config
+from project_eq.config import Config, ModelProfile
 from project_eq.memory import Store
 from project_eq.privacy import redact
 from project_eq.provider import MockProvider
 from project_eq.replies import MODES, Result, instructions
-from project_eq.service import prepare_request, run_request
+from project_eq.service import fallback_allowed, prepare_request, run_request
 
 
 def test_redaction():
@@ -30,6 +30,26 @@ def test_config_and_secret_fields(tmp_path):
     db.save_config(cfg)
     assert db.config() == cfg
     assert "api_key" not in db.config().model_dump()
+
+
+def test_model_profiles_migrate_and_preserve_default_and_fallback():
+    legacy = Config.model_validate({
+        "protocol": "Responses", "base_url": "https://primary.test/v1", "model": "primary-model",
+    })
+    assert len(legacy.profiles) == 1
+    assert legacy.default_model_id == "default"
+
+    backup = ModelProfile(id="backup", protocol="Mock", model="backup-model")
+    config = Config.model_validate({
+        **legacy.model_dump(), "profiles": [legacy.profiles[0].model_dump(), backup.model_dump()],
+        "default_model_id": "backup", "fallback_enabled": True, "fallback_model_id": "default",
+    })
+    assert config.protocol == "Mock"
+    assert config.model == "backup-model"
+    assert config.for_model("default").model == "primary-model"
+    assert config.fallback_enabled
+    assert fallback_allowed(TimeoutError())
+    assert not fallback_allowed(ValueError("invalid response"))
 
 
 def test_memory_crud_search_and_isolation(tmp_path):

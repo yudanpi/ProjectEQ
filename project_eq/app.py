@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLineEdit,
@@ -42,17 +43,16 @@ from PySide6.QtWidgets import (
 
 from .analysis import show_transcript
 from .capture import Preview, Selection, encode
-from .config import Config, Credentials
+from .config import Config, Credentials, ModelProfile
 from .hotkey import Hotkey
 from .memory import Store
 from .privacy import redact
-from .replies import MODES
-from .service import prepare_request, run_request
+from .replies import MODES, REWRITE_GUIDANCE
+from .service import fallback_allowed, prepare_request, run_request
 from .style import apply_style, setup_font
 from .tasks import Tasks
 from .widgets import (
     DragRegion,
-    approve,
     button,
     card,
     clear_layout,
@@ -92,8 +92,8 @@ class Window(QWidget):
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle("Project EQ · 情感协处理器")
-        self.setMinimumSize(590, 535)
-        self.resize(770, 755)
+        self.setMinimumSize(590, 550)
+        self.resize(770, 720)
         self.desktop = Desktop()
         self.hotkey = Hotkey(self.desktop, self.wake)
         QApplication.instance().installNativeEventFilter(self.hotkey)
@@ -106,6 +106,7 @@ class Window(QWidget):
         self.selection = None
         self.capture_pending = False
         self.active_request = None
+        self.pending_fallback = None
         self.preparing = False
         self.request_context = 0
         self.memory_generation = 0
@@ -114,6 +115,10 @@ class Window(QWidget):
         self.quitting = False
         self.last_usage = ""
         self.stream_buffer = []
+        self.model_profiles = []
+        self.editing_profile_id = ""
+        self.model_dirty = False
+        self.populating_models = False
         self.stream_timer = QTimer(self)
         self.stream_timer.setSingleShot(True)
         self.stream_timer.setInterval(36)
@@ -148,31 +153,49 @@ class Window(QWidget):
         self.surface.setObjectName("surface")
         outer_frame.addWidget(self.surface)
         outer = QVBoxLayout(self.surface)
-        outer.setContentsMargins(16, 13, 16, 13)
+        outer.setContentsMargins(20, 13, 20, 10)
         outer.setSpacing(10)
+
         self.drag_region = DragRegion(self)
         heading = QHBoxLayout(self.drag_region)
         heading.setContentsMargins(0, 0, 0, 0)
+        heading.setSpacing(9)
         title = label("Project EQ", "title")
-        self.provider_badge = label("Mock", "note")
+        self.provider_badge = label("Mock", "badge")
         for item in (title, self.provider_badge):
             item.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             heading.addWidget(item)
         heading.addStretch()
         self.pin = button("置顶", self.toggle_top)
+        self.pin.setObjectName("windowButton")
+        self.pin.setToolTip("保持窗口置顶")
         self.pin.setCheckable(True)
         self.pin.setChecked(True)
-        header = row(outer, self.drag_region, self.pin, button("隐藏", self.hide_panel), button("退出", self.quit))
+        hide = button("—", self.hide_panel)
+        hide.setObjectName("windowButton")
+        hide.setToolTip("隐藏到托盘 · Esc")
+        close = button("×", self.quit)
+        close.setObjectName("closeButton")
+        close.setToolTip("退出 Project EQ")
+        header = row(outer, self.drag_region, self.pin, hide, close)
+        header.setSpacing(3)
         header.setStretch(0, 1)
+
         self.nav = QButtonGroup(self)
         self.nav.setExclusive(True)
-        bar = QHBoxLayout()
+        nav_bar = QWidget()
+        nav_bar.setObjectName("navBar")
+        bar = QHBoxLayout(nav_bar)
+        bar.setContentsMargins(3, 3, 3, 3)
+        bar.setSpacing(2)
         for index, name in enumerate(("聊天", "分析与回复", "联系人记忆", "模型配置", "设置")):
             item = button(name, lambda checked=False, i=index: self.navigate(i))
+            item.setObjectName("navButton")
             item.setCheckable(True)
             self.nav.addButton(item, index)
-            bar.addWidget(item)
-        outer.addLayout(bar)
+            bar.addWidget(item, 1)
+        outer.addWidget(nav_bar)
+
         self.stack = QStackedWidget()
         outer.addWidget(self.stack, 1)
         self.build_context(page(self.stack))
@@ -180,8 +203,20 @@ class Window(QWidget):
         self.build_memory(page(self.stack))
         self.build_model(page(self.stack))
         self.build_settings(page(self.stack))
+        self.fallback_panel = QWidget()
+        fallback_row = QHBoxLayout(self.fallback_panel)
+        fallback_row.setContentsMargins(0, 0, 0, 0)
+        self.fallback_note = label("", "note", True)
+        self.fallback_send = button("发送给备用模型", lambda: self.finish_fallback(True))
+        self.fallback_cancel = button("取消", lambda: self.finish_fallback(False))
+        fallback_row.addWidget(self.fallback_note, 1)
+        fallback_row.addWidget(self.fallback_send)
+        fallback_row.addWidget(self.fallback_cancel)
+        outer.addWidget(self.fallback_panel)
+        self.fallback_panel.hide()
         self.status_label = label("正在启动", "note", True)
         self.cancel_button = button("取消生成", self.cancel_request)
+        self.cancel_button.setObjectName("ghost")
         self.cancel_button.hide()
         footer = row(outer, self.status_label, self.cancel_button, QSizeGrip(self))
         footer.setStretch(0, 1)
@@ -190,10 +225,26 @@ class Window(QWidget):
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.analyze)
 
     def build_context(self, layout):
-        column = card(layout, "聊天上下文")
+        container = QFrame()
+        container.setObjectName("chatCard")
+        column = QVBoxLayout(container)
+        column.setContentsMargins(20, 18, 20, 18)
+        column.setSpacing(12)
+        layout.addWidget(container, 1)
+
+        heading = QHBoxLayout()
+        heading.setSpacing(12)
+        title_column = QVBoxLayout()
+        title_column.setSpacing(5)
+        title_column.addWidget(label("聊天内容", "section"))
         self.source = label("", "note", True)
-        column.addWidget(self.source)
-        row(column, button("截取聊天区域", self.capture), button("载入示例", self.example), None, button("清空本次", self.clear_session))
+        title_column.addWidget(self.source)
+        heading.addLayout(title_column, 1)
+        capture = button("截取聊天区域", self.capture)
+        capture.setObjectName("secondary")
+        heading.addWidget(capture, 0, Qt.AlignmentFlag.AlignTop)
+        column.addLayout(heading)
+
         self.preview_panel = QWidget()
         preview_layout = QVBoxLayout(self.preview_panel)
         preview_layout.setContentsMargins(0, 0, 0, 0)
@@ -206,27 +257,85 @@ class Window(QWidget):
         row(preview_layout, self.recognize_button, button("移除截图", self.remove_image), None)
         column.addWidget(self.preview_panel)
         self.preview_panel.hide()
+
         self.transcript = QPlainTextEdit()
+        self.transcript.setObjectName("transcript")
         self.transcript.setPlaceholderText("粘贴聊天记录，建议用「我：」「对方：」标记发言")
-        self.transcript.setMinimumHeight(130)
+        self.transcript.setMinimumHeight(170)
         self.transcript.setAccessibleName("聊天记录")
-        column.addWidget(self.transcript)
-        row(column, button("脱敏聊天文本", self.redact_text), None)
-        options = card(layout, "回复设置")
+        column.addWidget(self.transcript, 1)
+
+        example = button("载入示例", self.example)
+        example.setObjectName("ghost")
+        redact = button("脱敏文本", self.redact_text)
+        redact.setObjectName("ghost")
+        clear = button("清空", self.clear_session)
+        clear.setObjectName("ghost")
+        row(column, example, redact, None, clear)
+
+        divider = QFrame()
+        divider.setObjectName("divider")
+        divider.setFixedHeight(1)
+        column.addWidget(divider)
+        column.addWidget(label("回复设置", "section"))
+
+        fields = QHBoxLayout()
+        fields.setSpacing(14)
+        contact_field = QVBoxLayout()
+        contact_field.setSpacing(6)
+        contact_field.addWidget(label("联系人别名", "fieldLabel"))
         self.contact = QLineEdit()
-        self.contact.setPlaceholderText("可选，填写联系人别名")
+        self.contact.setPlaceholderText("选填，用于匹配联系人记忆")
         self.contact.setAccessibleName("联系人别名")
-        self.include_memory = QCheckBox("本次使用该联系人记忆")
-        row(options, self.contact, self.include_memory)
+        contact_field.addWidget(self.contact)
+        fields.addLayout(contact_field, 3)
+
+        mode_field = QVBoxLayout()
+        mode_field.setSpacing(6)
+        mode_field.addWidget(label("回复语气", "fieldLabel"))
         self.mode = combo(MODES)
         self.mode.setAccessibleName("回复模式")
+        self.mode.currentTextChanged.connect(self.mode_changed)
+        mode_field.addWidget(self.mode)
+        fields.addLayout(mode_field, 2)
+        column.addLayout(fields)
+
+        self.draft_toggle = button("＋ 添加草稿或指令", self.set_draft_visible)
+        self.draft_toggle.setObjectName("ghost")
+        self.draft_toggle.setCheckable(True)
+        self.draft_container = QWidget()
+        draft_layout = QVBoxLayout(self.draft_container)
+        draft_layout.setContentsMargins(0, 0, 0, 0)
         self.draft = QPlainTextEdit()
-        self.draft.setPlaceholderText("可选。可填写自己的草稿、回复语气或自定义指令。")
+        self.draft.setPlaceholderText("可填写自己的草稿、回复语气或自定义指令。")
         self.draft.setFixedHeight(78)
         self.draft.setAccessibleName("草稿或指令")
-        options.addWidget(self.draft)
-        row(options, self.mode, None, button("分析并生成", self.analyze, True))
-        layout.addStretch()
+        draft_layout.addWidget(self.draft)
+        column.addWidget(self.draft_container)
+        self.draft_container.hide()
+
+        self.include_memory = QCheckBox("使用联系人记忆")
+        self.request_model = combo([])
+        self.request_model.setObjectName("modelPicker")
+        self.request_model.setAccessibleName("本次调用模型")
+        self.request_model.setToolTip("仅更改本次生成使用的模型")
+        self.request_model.currentIndexChanged.connect(lambda _: self.update_screenshot_destination())
+        self.request_model.setMaximumWidth(155)
+        generate = button("分析并生成", self.analyze, True)
+        generate.setMinimumWidth(124)
+        generate.setToolTip("分析聊天并生成回复 · Ctrl+Enter")
+        row(column, self.include_memory, self.draft_toggle, None, self.request_model, generate)
+
+    def set_draft_visible(self, visible):
+        self.draft_container.setVisible(visible)
+        self.draft_toggle.setChecked(visible)
+        self.draft_toggle.setText("− 收起草稿或指令" if visible else "＋ 添加草稿或指令")
+        if visible:
+            self.draft.setFocus()
+
+    def mode_changed(self, mode):
+        if mode in {"措辞润色", "自定义指令"}:
+            self.set_draft_visible(True)
 
     def build_results(self, layout):
         stream_card = card(layout, "生成进度")
@@ -272,31 +381,123 @@ class Window(QWidget):
         layout.addStretch()
 
     def build_model(self, layout):
-        column = card(layout, "AI 模型配置")
-        form = QFormLayout()
+        column = card(layout)
+        column.setContentsMargins(18, 14, 18, 14)
+        column.setSpacing(7)
+        title_row = row(column, label("模型服务", "section"), None)
+        self.model_state = label("未测试", "badge")
+        title_row.insertWidget(2, self.model_state)
+
+        self.default_model = combo([])
+        self.default_model.setAccessibleName("默认模型")
+        self.default_model.currentIndexChanged.connect(self.default_changed)
+        new_model = button("新建模型", self.new_model)
+        new_model.setObjectName("secondary")
+        delete_model = button("删除", self.delete_model)
+        delete_model.setObjectName("ghost")
+        default_row = row(column, label("优先使用", "fieldLabel"), self.default_model, new_model, delete_model)
+        default_row.setStretch(1, 1)
+
+        self.fallback_toggle = QCheckBox("失败时尝试备用模型")
+        self.fallback_toggle.toggled.connect(self.fallback_toggled)
+        self.fallback_model = combo([])
+        self.fallback_model.setAccessibleName("备用模型")
+        self.fallback_model.setMinimumWidth(240)
+        self.fallback_model.currentIndexChanged.connect(self.mark_model_dirty)
+        fallback_row = row(column, self.fallback_toggle, self.fallback_model, None)
+        fallback_row.setStretch(2, 1)
+
+        divider = QFrame()
+        divider.setObjectName("divider")
+        divider.setFixedHeight(1)
+        column.addWidget(divider)
+
+        form = QGridLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(6)
         self.protocol = combo(["Mock", "Responses", "Chat Completions"])
-        self.base_url = QLineEdit()
+        self.protocol.currentTextChanged.connect(self.mark_model_dirty)
         self.model = QLineEdit()
+        self.model.textChanged.connect(self.mark_model_dirty)
+        form.addWidget(label("接口协议", "fieldLabel"), 0, 0)
+        form.addWidget(label("模型", "fieldLabel"), 0, 1)
+        form.addWidget(self.protocol, 1, 0)
+        form.addWidget(self.model, 1, 1)
+        form.setColumnStretch(0, 2)
+        form.setColumnStretch(1, 3)
+        column.addLayout(form)
+
+        column.addWidget(label("Base URL", "fieldLabel"))
+        self.base_url = QLineEdit()
+        self.base_url.textChanged.connect(self.mark_model_dirty)
+        column.addWidget(self.base_url)
+        column.addWidget(label("API Key", "fieldLabel"))
         self.api_key = QLineEdit()
         self.api_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key.setPlaceholderText("留空沿用该地址已保存的凭据")
+        self.api_key.setPlaceholderText("留空则沿用该地址已保存的本机凭据")
+        self.api_key.textChanged.connect(self.mark_model_dirty)
+        self.show_key = button("显示", self.toggle_key_visibility)
+        self.show_key.setObjectName("ghost")
+        self.show_key.setCheckable(True)
+        key_row = row(column, self.api_key, self.show_key)
+        key_row.setStretch(0, 1)
+
+        self.advanced_toggle = button("高级设置  ⌄", self.set_advanced_visible)
+        self.advanced_toggle.setObjectName("ghost")
+        self.advanced_toggle.setCheckable(True)
+        row(column, self.advanced_toggle, None, label("凭据仅存本机 · 按 Base URL 隔离", "note"))
+        self.advanced_container = QWidget()
+        advanced = QHBoxLayout(self.advanced_container)
+        advanced.setContentsMargins(0, 0, 0, 0)
+        advanced.addWidget(label("总超时", "fieldLabel"))
         self.timeout = QSpinBox()
         self.timeout.setRange(5, 240)
         self.timeout.setSuffix(" 秒")
-        for title, widget in (
-            ("接口", self.protocol), ("Base URL", self.base_url), ("模型", self.model),
-            ("API Key", self.api_key), ("总超时", self.timeout),
-        ):
-            form.addRow(title, widget)
-        column.addLayout(form)
-        column.addWidget(label("本地凭据按 Base URL 隔离。连接测试仅发送固定测试文本。", "note", True))
-        self.model_save = button("保存模型", self.save_model, True)
-        row(column, self.model_save, button("测试连接", self.test_model), None, button("删除该地址凭据", self.remove_key))
-        usage_col = card(layout, "Token 用量")
-        self.usage_label = label("暂无统计", "note", True)
+        self.timeout.valueChanged.connect(self.mark_model_dirty)
+        advanced.addWidget(self.timeout)
+        self.vision = QCheckBox("支持截图识别（视觉）")
+        self.vision.toggled.connect(self.mark_model_dirty)
+        advanced.addWidget(self.vision)
+        advanced.addStretch()
+        column.addWidget(self.advanced_container)
+        self.advanced_container.hide()
+
+        credentials = button("删除已存凭据", self.remove_key)
+        credentials.setObjectName("danger")
+        test = button("测试连接", self.test_model)
+        test.setToolTip("连接测试只发送固定测试文本")
+        self.model_save = button("保存设置", self.save_model, True)
+        row(column, credentials, None, test, self.model_save)
+
+        usage_col = card(layout)
+        refresh = button("刷新", self.refresh_usage)
+        refresh.setObjectName("ghost")
+        row(usage_col, label("Token 用量", "section"), None, refresh)
+        self.usage_label = label("暂无统计，取决于服务商是否返回用量", "note", True)
         usage_col.addWidget(self.usage_label)
-        row(usage_col, button("刷新用量", self.refresh_usage), None)
+        metrics = QHBoxLayout()
+        metrics.setSpacing(28)
+        self.usage_values = {}
+        for key, title in (("input", "输入 Token"), ("output", "输出 Token"), ("total", "合计")):
+            metric = QVBoxLayout()
+            metric.setSpacing(3)
+            metric.addWidget(label(title, "fieldLabel"))
+            value = label("—", "metric")
+            self.usage_values[key] = value
+            metric.addWidget(value)
+            metrics.addLayout(metric)
+        metrics.addStretch()
+        usage_col.addLayout(metrics)
         layout.addStretch()
+
+    def set_advanced_visible(self, visible):
+        self.advanced_container.setVisible(visible)
+        self.advanced_toggle.setChecked(visible)
+        self.advanced_toggle.setText("高级设置  ⌃" if visible else "高级设置  ⌄")
+
+    def toggle_key_visibility(self, visible):
+        self.api_key.setEchoMode(QLineEdit.EchoMode.Normal if visible else QLineEdit.EchoMode.Password)
+        self.show_key.setText("隐藏" if visible else "显示")
 
     def build_settings(self, layout):
         column = card(layout, "系统设置")
@@ -506,7 +707,7 @@ class Window(QWidget):
         self.status("检查截图，遮盖敏感信息后可识别")
 
     def update_screenshot_destination(self):
-        cfg = self.config
+        cfg = self.selected_model_config() if self.request_model.count() else self.config
         is_mock = cfg.protocol == "Mock"
         self.recognize_button.setText("识别截图" if is_mock else "发送并识别")
         self.screenshot_destination.setText(
@@ -538,6 +739,7 @@ class Window(QWidget):
         self.contact.clear()
         self.include_memory.setChecked(False)
         self.draft.clear()
+        self.set_draft_visible(False)
         self.remove_image()
         self.stream.clear()
         self.stream_frame.hide()
@@ -549,6 +751,9 @@ class Window(QWidget):
         if not hasattr(self, "store"):
             self.status("本地数据库尚未就绪")
             return False
+        if self.pending_fallback is not None:
+            self.status("请先处理备用模型提示")
+            return False
         if self.active_request is not None or self.preparing:
             self.status("已有请求正在处理")
             return False
@@ -557,7 +762,10 @@ class Window(QWidget):
     def recognize(self):
         if not self.can_request() or not self.preview_panel.isVisible() or self.preview.image.isNull():
             return
-        config = self.config
+        config = self.selected_model_config()
+        if not config.vision:
+            self.status("该模型未开启视觉能力，请更换模型或在高级设置中开启")
+            return
         image = self.preview.image.copy()
         self.start_request(config, "vision", image=image)
 
@@ -577,15 +785,12 @@ class Window(QWidget):
             return
         self.preparing = True
         generation = self.request_context
-        cfg, contact, include = self.config, self.contact.text().strip(), self.include_memory.isChecked()
+        cfg, contact, include = self.selected_model_config(), self.contact.text().strip(), self.include_memory.isChecked()
         target = self.target
 
         def prepared(data):
             self.preparing = False
             if generation != self.request_context:
-                return
-            if cfg.protocol != "Mock" and not approve(self, cfg.base_url, f"模型 {cfg.model} · {mode}", data):
-                self.status("已取消发送")
                 return
             self.start_request(cfg, "analyze", data, mode, contact, target=target)
 
@@ -594,11 +799,31 @@ class Window(QWidget):
             if generation == self.request_context:
                 self.status(explain(error))
 
-        self.disk("正在准备发送预览", lambda: prepare_request(self.store, cfg, contact, transcript, draft, include), prepared, failed)
+        self.disk("正在准备请求…", lambda: prepare_request(self.store, cfg, contact, transcript, draft, include), prepared, failed)
 
-    def start_request(self, cfg, kind, data="", mode="", contact="", image=None, candidate_key="", target=None):
-        status = "正在连接模型…" if cfg.protocol != "Mock" else "正在运行 Mock…"
+    def fallback_for(self, cfg, kind):
+        if kind not in {"analyze", "vision"} or not self.config.fallback_enabled:
+            return None
+        fallback = self.config.for_model(self.config.fallback_model_id)
+        same_model = (
+            fallback.protocol == cfg.protocol and fallback.base_url == cfg.base_url
+            and fallback.model == cfg.model
+        )
+        if same_model or (kind == "vision" and not fallback.vision):
+            return None
+        return fallback
+
+    def start_request(self, cfg, kind, data="", mode="", contact="", image=None, candidate_key="",
+                      target=None, allow_fallback=True, fallback_from="", on_rewrite=None):
+        if fallback_from:
+            status = f"正在连接备用模型 {cfg.model}…"
+        else:
+            status = "正在连接模型…" if cfg.protocol != "Mock" else "正在运行 Mock…"
+        if kind == "rewrite":
+            status = f"正在改写… · {mode}"
         self.status(status)
+        if kind == "test":
+            self.model_state.setText("正在测试")
         self.stream.clear()
         if kind == "analyze":
             self.stream_status.setText(status)
@@ -607,10 +832,17 @@ class Window(QWidget):
             self.stream_frame.show()
             self.stack.currentWidget().verticalScrollBar().setValue(0)
         self.cancel_button.setVisible(kind != "analyze")
+        emitted = False
 
         async def run(progress):
+            def tracked(delta):
+                nonlocal emitted
+                if delta:
+                    emitted = True
+                progress(delta)
+
             payload = await asyncio.to_thread(encode, image) if image is not None and cfg.protocol != "Mock" else None
-            return await run_request(self.store, cfg, kind, data, mode, payload, progress, candidate_key)
+            return await run_request(self.store, cfg, kind, data, mode, payload, tracked, candidate_key)
 
         def done(value):
             self.end_request()
@@ -623,13 +855,18 @@ class Window(QWidget):
                     self.transcript.setPlainText(transcript)
                     self.navigate(0)
                 self.status("请核对识别结果和发言者" if transcript else "未识别到聊天内容")
+                if fallback_from:
+                    self.status(f"{self.status_label.text()} · 已使用备用模型 {cfg.model}")
             elif kind == "analyze":
-                self.render_result(result, mode, contact, cfg.protocol == "Mock", target)
+                self.render_result(result, mode, contact, cfg, target, fallback_from)
                 self.status("已生成三种回复，可编辑后复制")
+            elif kind == "rewrite":
+                on_rewrite(result.text)
             else:
+                self.model_state.setText("连接正常")
                 self.status("连接测试通过")
             if usage:
-                self.last_usage = f"本次输入 {usage[0]} · 输出 {usage[1]}"
+                self.last_usage = f"本次输入 {usage[0]:,} · 输出 {usage[1]:,}"
                 if kind == "test":
                     self.refresh_usage()
                 self.status(f"{self.status_label.text()} · {self.last_usage}")
@@ -637,8 +874,30 @@ class Window(QWidget):
                 self.status(f"{self.status_label.text()} · {warning}")
 
         def fail(error):
+            fallback = self.fallback_for(cfg, kind) if allow_fallback and not emitted and fallback_allowed(error) else None
             self.end_request()
-            self.status(explain(error))
+            if fallback:
+                def send_to_fallback():
+                    self.start_request(
+                        fallback, kind, data, mode, contact, image, target=target,
+                        allow_fallback=False, fallback_from=cfg.model,
+                    )
+
+                if fallback.protocol == "Mock":
+                    send_to_fallback()
+                else:
+                    self.pending_fallback = send_to_fallback
+                    payload_name = "本次提交的已遮盖截图" if kind == "vision" else "本次分析内容"
+                    self.fallback_note.setText(
+                        f"主模型未完成。可将{payload_name}发送给 {fallback.model} · {fallback.base_url}"
+                    )
+                    self.fallback_panel.show()
+                    self.status("等待是否使用备用模型")
+                return
+            if kind == "test":
+                self.model_state.setText("测试失败")
+            message = explain(error)
+            self.status(f"主模型与备用模型均未完成 · {message}" if fallback_from else message)
 
         self.active_request = self.submit(run, done, fail)
 
@@ -676,6 +935,7 @@ class Window(QWidget):
         self.stream_frame.hide()
 
     def cancel_request(self):
+        self.finish_fallback(False)
         if self.active_request is not None:
             job = self.active_request
             self.callbacks.pop(job, None)
@@ -683,9 +943,26 @@ class Window(QWidget):
             self.tasks.cancel(job)
             self.status("已取消生成")
 
-    def render_result(self, result, mode, contact, is_mock, target):
+    def finish_fallback(self, send):
+        pending = self.pending_fallback
+        if pending is None:
+            return
+        self.pending_fallback = None
+        self.fallback_panel.hide()
+        self.fallback_note.clear()
+        if send:
+            pending()
+        else:
+            self.status("已取消备用模型发送")
+
+    def render_result(self, result, mode, contact, config, target, fallback_from=""):
         clear_layout(self.results)
-        self.result_context.setText(f"{mode} · {contact or '未选择联系人'}" + (" · Mock 演示" if is_mock else ""))
+        context = f"{mode} · {contact or '未选择联系人'} · {config.model}"
+        if config.protocol == "Mock":
+            context += " · Mock 演示"
+        if fallback_from:
+            context += f" · 已从 {fallback_from} 切换"
+        self.result_context.setText(context)
         analysis = card(self.results, "情绪与沟通分析")
         assessment = result.analysis
         grid = QGridLayout()
@@ -712,6 +989,14 @@ class Window(QWidget):
             editor.setAccessibleName(f"回复建议 {index}")
             editor.setFixedHeight(84)
             column.addWidget(editor)
+            rewrite_buttons = [
+                button(action, lambda _=False, e=editor, a=action: self.rewrite_reply(e, config, a))
+                for action in REWRITE_GUIDANCE
+            ]
+            undo = button("撤销", editor.undo)
+            undo.hide()
+            editor.undoAvailable.connect(undo.setVisible)
+            row(column, *rewrite_buttons, undo, None)
             column.addWidget(label(f"适用 · {reply.fit}\n风险 · {reply.risk}", "note", True))
             insert = button("填入输入框", lambda _=False, e=editor: self.fill(e.toPlainText(), target))
             insert.setEnabled(bool(target and target.app))
@@ -721,6 +1006,33 @@ class Window(QWidget):
             for item in result.memories:
                 row(column, label(f"{item.category} · {item.content}", wrap=True),
                     button("审核并保存", lambda _=False, i=item: self.save_suggestion(contact, i)))
+
+    def rewrite_reply(self, editor, config, action):
+        if not self.can_request() or QApplication.activeModalWidget():
+            return
+        original = editor.toPlainText()
+        if not original.strip():
+            self.status("请先填写要改写的回复")
+            return
+        if len(original) > 50000:
+            self.status("回复过长，请缩短到 5 万字以内")
+            return
+        revision = editor.document().revision()
+        payload = redact(original) if config.protocol != "Mock" and config.redact else original
+        data = json.dumps({"当前回复": payload}, ensure_ascii=False, indent=2)
+        def apply_rewrite(text):
+            if editor.document().revision() != revision:
+                self.status("这条回复已手动编辑，已保留你的修改")
+                return
+            if text == original.strip():
+                self.status("当前回复已符合要求" if config.protocol != "Mock" else "Mock 演示未改动当前回复")
+                return
+            cursor = editor.textCursor()
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(text)
+            self.status("已改写选中的回复，可撤销")
+
+        self.start_request(config, "rewrite", data, action, on_rewrite=apply_rewrite)
 
     def copy(self, text):
         if not text.strip():
@@ -842,15 +1154,164 @@ class Window(QWidget):
             self.disk("", self.store.usage, self.render_usage)
 
     def render_usage(self, items):
-        values = [f'{item["model"]} · {item["endpoint"]}\n输入 {item["input"]} · 输出 {item["output"]}' for item in items]
-        self.usage_label.setText("\n\n".join(values) if values else "暂无统计，取决于服务商是否返回用量")
+        values = [
+            f'{item["model"]} · {item["endpoint"]}  |  输入 {item["input"]:,} · 输出 {item["output"]:,}'
+            for item in items
+        ]
+        self.usage_label.setText("\n".join(values) if values else "暂无统计，取决于服务商是否返回用量")
+        received = sum(item["input"] for item in items)
+        sent = sum(item["output"] for item in items)
+        self.usage_values["input"].setText(f"{received:,}" if items else "—")
+        self.usage_values["output"].setText(f"{sent:,}" if items else "—")
+        self.usage_values["total"].setText(f"{received + sent:,}" if items else "—")
+
+    def mark_model_dirty(self, *_):
+        if not self.populating_models:
+            self.model_dirty = True
+            self.model_state.setText("未测试")
+
+    def working_profile(self, profile_id):
+        return next((item for item in self.model_profiles if item.id == profile_id), None)
+
+    def rebuild_model_combos(self, selected_id):
+        previous = self.populating_models
+        self.populating_models = True
+        try:
+            self.default_model.clear()
+            for profile in self.model_profiles:
+                self.default_model.addItem(profile.display_name, profile.id)
+            index = self.default_model.findData(selected_id)
+            self.default_model.setCurrentIndex(max(0, index))
+            self.refresh_fallback_choices()
+        finally:
+            self.populating_models = previous
+
+    def refresh_fallback_choices(self):
+        previous = self.populating_models
+        self.populating_models = True
+        try:
+            selected = self.fallback_model.currentData() or self.config.fallback_model_id
+            default_id = self.default_model.currentData()
+            self.fallback_model.clear()
+            for profile in self.model_profiles:
+                if profile.id != default_id:
+                    self.fallback_model.addItem(profile.display_name, profile.id)
+            index = self.fallback_model.findData(selected)
+            self.fallback_model.setCurrentIndex(max(0, index))
+            available = self.fallback_model.count() > 0
+            self.fallback_toggle.setEnabled(available)
+            if not available:
+                self.fallback_toggle.setChecked(False)
+            self.fallback_model.setEnabled(available)
+            self.fallback_model.setVisible(available and self.fallback_toggle.isChecked())
+        finally:
+            self.populating_models = previous
+
+    def load_profile(self, profile_id):
+        profile = self.working_profile(profile_id)
+        if not profile:
+            return
+        previous = self.populating_models
+        self.populating_models = True
+        try:
+            self.editing_profile_id = profile.id
+            index = self.default_model.findData(profile.id)
+            self.default_model.setCurrentIndex(index)
+            self.protocol.setCurrentText(profile.protocol)
+            self.base_url.setText(profile.base_url)
+            self.model.setText(profile.model)
+            self.timeout.setValue(profile.timeout)
+            self.vision.setChecked(profile.vision)
+            self.api_key.clear()
+            self.show_key.setChecked(False)
+            self.toggle_key_visibility(False)
+            self.refresh_fallback_choices()
+        finally:
+            self.populating_models = previous
+        self.model_dirty = False
+
+    def default_changed(self, index):
+        if self.populating_models:
+            return
+        profile_id = self.default_model.itemData(index)
+        if not profile_id or profile_id == self.editing_profile_id:
+            return
+        if self.model_dirty and not confirm(
+            self, "切换模型", "当前模型配置尚未保存，切换后将放弃这些修改，是否继续？",
+        ):
+            previous = self.populating_models
+            self.populating_models = True
+            self.default_model.setCurrentIndex(self.default_model.findData(self.editing_profile_id))
+            self.populating_models = previous
+            return
+        self.load_profile(profile_id)
+        self.status("保存设置后，将默认使用该模型")
+
+    def new_model(self):
+        if self.model_dirty and not confirm(
+            self, "新建模型", "当前模型配置尚未保存，继续新建将放弃这些修改，是否继续？",
+        ):
+            return
+        profile = ModelProfile()
+        self.model_profiles.append(profile)
+        self.rebuild_model_combos(profile.id)
+        self.load_profile(profile.id)
+        self.model_dirty = True
+        self.model_state.setText("未测试")
+        self.model.setFocus()
+        self.status("填写新模型信息，然后保存设置")
+
+    def delete_model(self):
+        profile = self.working_profile(self.editing_profile_id)
+        if not profile:
+            return
+        if len(self.model_profiles) == 1:
+            self.status("至少保留一个模型")
+            return
+        if not confirm(self, "删除模型", f"删除 {profile.display_name}？已保存的系统凭据不会自动删除。"):
+            return
+        self.model_profiles = [item for item in self.model_profiles if item.id != profile.id]
+        selected = self.model_profiles[0].id
+        self.rebuild_model_combos(selected)
+        self.load_profile(selected)
+        self.model_dirty = True
+        self.status("模型已移除，保存设置后生效")
+
+    def fallback_toggled(self, checked):
+        self.fallback_model.setVisible(checked and self.fallback_model.count() > 0)
+        self.mark_model_dirty()
+
+    def refresh_request_models(self):
+        selected = self.request_model.currentData()
+        available = {profile.id for profile in self.config.profiles}
+        if selected not in available:
+            selected = self.config.default_model_id
+        self.request_model.clear()
+        for profile in self.config.profiles:
+            name = "Mock · 本地演示" if profile.protocol == "Mock" else profile.model
+            self.request_model.addItem(name, profile.id)
+            self.request_model.setItemData(self.request_model.count() - 1, profile.display_name, Qt.ItemDataRole.ToolTipRole)
+        index = self.request_model.findData(selected)
+        self.request_model.setCurrentIndex(max(0, index))
+        self.request_model.setEnabled(len(self.config.profiles) > 1)
+
+    def selected_model_config(self):
+        return self.config.for_model(self.request_model.currentData())
 
     def populate_settings(self):
         cfg = self.config
-        self.protocol.setCurrentText(cfg.protocol)
-        self.base_url.setText(cfg.base_url)
-        self.model.setText(cfg.model)
-        self.timeout.setValue(cfg.timeout)
+        self.model_profiles = [profile.model_copy(deep=True) for profile in cfg.profiles]
+        self.rebuild_model_combos(cfg.default_model_id)
+        self.load_profile(cfg.default_model_id)
+        self.fallback_toggle.setChecked(cfg.fallback_enabled)
+        index = self.fallback_model.findData(cfg.fallback_model_id)
+        if index >= 0:
+            previous = self.populating_models
+            self.populating_models = True
+            self.fallback_model.setCurrentIndex(index)
+            self.populating_models = previous
+        self.fallback_model.setVisible(cfg.fallback_enabled and self.fallback_model.count() > 0)
+        self.refresh_request_models()
         self.hotkey_field.setText(cfg.hotkey)
         self.theme.setCurrentText(cfg.theme)
         self.top.setChecked(cfg.top)
@@ -858,12 +1319,25 @@ class Window(QWidget):
         self.redact.setChecked(cfg.redact)
         self.provider_badge.setText(cfg.protocol)
         self.update_screenshot_destination()
+        self.model_dirty = False
 
     def model_values(self):
         try:
+            edited = ModelProfile(
+                id=self.editing_profile_id, protocol=self.protocol.currentText(),
+                base_url=self.base_url.text(), model=self.model.text(),
+                timeout=self.timeout.value(), vision=self.vision.isChecked(),
+            )
+            profiles = [edited if item.id == edited.id else item for item in self.model_profiles]
+            if not any(item.id == edited.id for item in profiles):
+                profiles.append(edited)
+            default_id = self.default_model.currentData() or edited.id
+            fallback_id = self.fallback_model.currentData() if self.fallback_toggle.isChecked() else ""
             return Config.model_validate({
-                **self.config.model_dump(), "protocol": self.protocol.currentText(),
-                "base_url": self.base_url.text(), "model": self.model.text(), "timeout": self.timeout.value(),
+                **self.config.model_dump(), "protocol": edited.protocol, "base_url": edited.base_url,
+                "model": edited.model, "timeout": edited.timeout, "vision": edited.vision,
+                "profiles": [item.model_dump() for item in profiles], "default_model_id": default_id,
+                "fallback_enabled": self.fallback_toggle.isChecked(), "fallback_model_id": fallback_id or "",
             })
         except ValidationError as error:
             self.status(error.errors(include_input=False, include_context=False)[0]["msg"])
@@ -931,6 +1405,8 @@ class Window(QWidget):
             if model:
                 self.api_key.clear()
             self.populate_settings()
+            if model:
+                self.request_model.setCurrentIndex(self.request_model.findData(config.default_model_id))
             if self.apply_window():
                 self.status("设置已保存")
 
@@ -969,7 +1445,7 @@ def show_usage_agreement(parent=None, *, prompt=False):
     )
     dialog.setInformativeText(
         "• 截取的图片先在本机预览。使用真实模型时，点击「发送并识别」会将遮盖后的截图发送到预览中显示的地址。"
-        "\n\n• 分析聊天时，你可以在发送前查看将提交的文本和所选联系人记忆。文本自动脱敏仅覆盖部分常见格式，截图请手动遮盖。"
+        "\n\n• 点击「分析并生成」会向所选在线模型发送聊天、草稿和本次勾选的联系人记忆。点击快捷改写只会发送当前一条回复。文本自动脱敏仅覆盖部分常见格式，截图请手动遮盖。"
         "\n\n• 请只提交你有权使用的内容。模型服务商处理收到的数据时适用其自身规则。Mock 模式在本机运行。"
         "\n\n• 联系人记忆和用量统计保存在本机，可在设置里清理。导出的文件由你保管。"
     )
